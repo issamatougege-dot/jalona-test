@@ -27,15 +27,18 @@ export default {
     if (!env.ANTHROPIC_API_KEY) return json({ error: "not_granted" }, 503, h);
 
     const ip = req.headers.get("CF-Connecting-IP") || "?";
-    const MAX = +(env.WEEKLY_LIMIT || 5);
+    const MAX = +(env.FREE_LIMIT || 5);
+    const DAYS = +(env.PERIOD_DAYS || 5);
     const exempt = (env.EXEMPT_IPS || "").split(",").map((s) => s.trim()).includes(ip);
-    const week = Math.floor((Date.now() / 864e5 + 3) / 7);
-    const reset = new Date((7 * week + 4) * 864e5).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" });
-    const key = "w" + week + ":" + ip;
-    let used = 0;
-    if (!exempt) { used = env.LIMITS ? (+(await env.LIMITS.get(key)) || 0) : (hits.get(key) || 0); }
-    if (!exempt && used >= MAX) return json({ error: "rate_limited", code: "free_limit", limit: MAX, remaining: 0, reset, message: "Version gratuite : " + MAX + " demandes par semaine. Ton compteur repart à zéro le " + reset + "." }, 429, h);
-    if (!exempt) { used++; if (env.LIMITS) await env.LIMITS.put(key, String(used), { expirationTtl: 8 * 86400 }); else hits.set(key, used); if (hits.size > 5000) hits.clear(); }
+    const key = "u:" + ip;
+    const now = Date.now();
+    let rec = { start: now, used: 0 };
+    if (!exempt) { const raw = env.LIMITS ? await env.LIMITS.get(key) : hits.get(key); try { const o = typeof raw === "string" ? JSON.parse(raw) : raw; if (o && now < o.start + DAYS * 864e5) rec = o; } catch (e) {} }
+    const resetAt = rec.start + DAYS * 864e5;
+    const reset = new Date(resetAt).toISOString();
+    const resetFr = new Date(resetAt).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" });
+    if (!exempt && rec.used >= MAX) return json({ error: "rate_limited", code: "free_limit", limit: MAX, days: DAYS, remaining: 0, reset, message: "Version gratuite : " + MAX + " demandes tous les " + DAYS + " jours. Ton compteur repart à zéro le " + resetFr + "." }, 429, h);
+    if (!exempt) { rec.used++; if (env.LIMITS) await env.LIMITS.put(key, JSON.stringify(rec), { expirationTtl: Math.ceil((resetAt - now) / 1000) + 3600 }); else hits.set(key, rec); if (hits.size > 5000) hits.clear(); }
 
     let body;
     try { body = await req.json(); } catch { return json({ error: "generic" }, 400, h); }
@@ -68,6 +71,6 @@ export default {
     const msg = await r.json();
     if (msg.stop_reason === "refusal") return json({ error: "generic" }, 422, h);
     const text = (msg.content || []).filter(b => b.type === "text").map(b => b.text).join("");
-    return json({ text, limit: exempt ? null : MAX, remaining: exempt ? null : Math.max(0, MAX - used), reset }, 200, h);
+    return json({ text, limit: exempt ? null : MAX, days: DAYS, remaining: exempt ? null : Math.max(0, MAX - rec.used), reset }, 200, h);
   },
 };
