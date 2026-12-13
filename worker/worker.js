@@ -27,11 +27,15 @@ export default {
     if (!env.ANTHROPIC_API_KEY) return json({ error: "not_granted" }, 503, h);
 
     const ip = req.headers.get("CF-Connecting-IP") || "?";
-    const now = Date.now(), perHour = +(env.PER_HOUR || 30);
-    const list = (hits.get(ip) || []).filter(t => now - t < 3600e3);
-    if (list.length >= perHour) return json({ error: "rate_limited" }, 429, h);
-    list.push(now); hits.set(ip, list);
-    if (hits.size > 5000) hits.clear();
+    const MAX = +(env.WEEKLY_LIMIT || 5);
+    const exempt = (env.EXEMPT_IPS || "").split(",").map((s) => s.trim()).includes(ip);
+    const week = Math.floor((Date.now() / 864e5 + 3) / 7);
+    const reset = new Date((7 * week + 4) * 864e5).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" });
+    const key = "w" + week + ":" + ip;
+    let used = 0;
+    if (!exempt) { used = env.LIMITS ? (+(await env.LIMITS.get(key)) || 0) : (hits.get(key) || 0); }
+    if (!exempt && used >= MAX) return json({ error: "rate_limited", code: "free_limit", limit: MAX, remaining: 0, reset, message: "Version gratuite : " + MAX + " demandes par semaine. Ton compteur repart à zéro le " + reset + "." }, 429, h);
+    if (!exempt) { used++; if (env.LIMITS) await env.LIMITS.put(key, String(used), { expirationTtl: 8 * 86400 }); else hits.set(key, used); if (hits.size > 5000) hits.clear(); }
 
     let body;
     try { body = await req.json(); } catch { return json({ error: "generic" }, 400, h); }
@@ -64,6 +68,6 @@ export default {
     const msg = await r.json();
     if (msg.stop_reason === "refusal") return json({ error: "generic" }, 422, h);
     const text = (msg.content || []).filter(b => b.type === "text").map(b => b.text).join("");
-    return json({ text }, 200, h);
+    return json({ text, limit: exempt ? null : MAX, remaining: exempt ? null : Math.max(0, MAX - used), reset }, 200, h);
   },
 };
