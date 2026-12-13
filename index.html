@@ -1219,11 +1219,11 @@ if(!window.claude){(()=>{
  const W="https://jalona.issamatougege.workers.dev";
  const b64=f=>new Promise((ok,ko)=>{const r=new FileReader();r.onload=()=>ok(String(r.result).split(",")[1]);r.onerror=ko;r.readAsDataURL(f)});
  const err=c=>{const e=new Error(c);e.code=c;return e};
- const flDate=()=>{const w=Math.floor((Date.now()/864e5+3)/7);const l=document.documentElement.lang||"fr";return new Date((7*w+4)*864e5).toLocaleDateString(l==="en"?"en-GB":l==="es"?"es-ES":"fr-FR",{weekday:"long",day:"numeric",month:"long",timeZone:"UTC"})};
- const fl=(d,n)=>{const l=document.documentElement.lang||"fr",x=d.limit||5,dt=flDate();
-  if(l==="en")return n>0?`Free version: ${x} requests per week. You have ${n} left this week. Your counter resets on ${dt}.`:`Free version: ${x} requests per week. You have used them all. Your counter resets on ${dt}.`;
-  if(l==="es")return n>0?`Versión gratuita: ${x} solicitudes por semana. Te quedan ${n} esta semana. Tu contador vuelve a cero el ${dt}.`:`Versión gratuita: ${x} solicitudes por semana. Ya las has usado todas. Tu contador vuelve a cero el ${dt}.`;
-  return n>0?`Version gratuite : ${x} demandes par semaine. Il te reste ${n} demande${n>1?"s":""} cette semaine. Ton compteur repart à zéro le ${dt}.`:`Version gratuite : ${x} demandes par semaine. Tu les as toutes utilisées. Ton compteur repart à zéro le ${dt}.`};
+ const flDate=d=>{const l=document.documentElement.lang||"fr";const t=d&&d.reset?new Date(d.reset):new Date(Date.now()+(d&&d.days||5)*864e5);return t.toLocaleString(l==="en"?"en-GB":l==="es"?"es-ES":"fr-FR",{weekday:"long",day:"numeric",month:"long",hour:"2-digit",minute:"2-digit"})};
+ const fl=(d,n)=>{const l=document.documentElement.lang||"fr",x=d.limit||5,j=d.days||5,dt=flDate(d);
+  if(l==="en")return n>0?`Free version: ${x} requests every ${j} days. You have ${n} left. Your counter resets on ${dt}.`:`Free version: ${x} requests every ${j} days. You have used them all. Your counter resets on ${dt}.`;
+  if(l==="es")return n>0?`Versión gratuita: ${x} solicitudes cada ${j} días. Te quedan ${n}. Tu contador vuelve a cero el ${dt}.`:`Versión gratuita: ${x} solicitudes cada ${j} días. Ya las has usado todas. Tu contador vuelve a cero el ${dt}.`;
+  return n>0?`Version gratuite : ${x} demandes tous les ${j} jours. Il te reste ${n} demande${n>1?"s":""}. Ton compteur repart à zéro le ${dt}.`:`Version gratuite : ${x} demandes tous les ${j} jours. Tu les as toutes utilisées. Ton compteur repart à zéro le ${dt}.`};
  const popFL=m=>{document.getElementById("flPop")?.remove();const o=document.createElement("div");o.id="flPop";o.setAttribute("role","dialog");o.setAttribute("aria-modal","true");
   o.style.cssText="position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px";
   const b=document.createElement("div");b.style.cssText="background:#fff;color:#222;max-width:380px;width:100%;border-radius:16px;padding:22px 20px;box-shadow:0 10px 40px rgba(0,0,0,.25);font:16px/1.45 system-ui,sans-serif;text-align:center";
