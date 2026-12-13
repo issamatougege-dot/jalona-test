@@ -1,9 +1,8 @@
-# Jalona : version de démonstration web
+# Jalona
 
 Réviser au collège, repère après repère.
 
-Cette page est une version de test de Jalona, ouverte dans n'importe quel navigateur, sans compte et sans connexion.
-Les fiches, quiz, cartes, histoires, aides aux devoirs et brevets blancs y montrent un exemple fixe (le théorème de Pythagore, 4e).
-La vérification et la correction des réponses sont réservées à l'application complète.
+Application de révision pour le collège (6e à 3e), en français, anglais et espagnol, ouverte dans n'importe quel navigateur, sans compte.
+Les fiches, quiz, cartes, histoires, aides aux devoirs et brevets blancs sont préparés par une intelligence artificielle, via le serveur du dossier `worker/` (la clé reste sur le serveur, jamais dans la page).
 
 IGG · igege439@outlook.com
