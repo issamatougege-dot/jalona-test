@@ -46,10 +46,22 @@ async function verifyCode(code, env) {
     const ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, keyCache.key, b64uDec(m[2]), new TextEncoder().encode(m[1]));
     if (!ok) return { error: "code_invalid" };
     const p = JSON.parse(new TextDecoder().decode(b64uDec(m[1])));
-    if (!p.i || !p.e) return { error: "code_invalid" };
+    if (!p.i || (!p.e && !p.d)) return { error: "code_invalid" };
+    const base = { id: String(p.i), name: String(p.n || ""), plan: p.p === "s" ? "s" : "m" };
+    if (p.d) {
+      // Code de stock (Chariow) : la durée démarre à la première utilisation.
+      const days = Math.min(400, Math.max(1, parseInt(p.d, 10) || 0));
+      const akey = "a:" + base.id;
+      let a = await kvGet(env, akey);
+      if (!a || !a.start) { a = { start: Date.now() }; await kvPut(env, akey, a, days * 86400 + 40 * 86400); }
+      const endMs = a.start + days * DAY;
+      const expires = new Date(endMs).toISOString().slice(0, 10);
+      if (!(endMs > Date.now())) return { error: "code_expired", expires };
+      return { ...base, expires, endMs };
+    }
     const end = Date.parse(p.e + "T23:59:59Z");
     if (!(end > Date.now())) return { error: "code_expired", expires: p.e };
-    return { id: String(p.i), name: String(p.n || ""), plan: p.p === "s" ? "s" : "m", expires: p.e };
+    return { ...base, expires: p.e, endMs: end };
   } catch (e) {
     return { error: "code_invalid" };
   }
@@ -102,7 +114,7 @@ export default {
       if (device && !srec.devices.includes(device)) {
         if (srec.devices.length >= DEVICES) return json({ error: "code_devices", devices: DEVICES }, 402, h);
         srec.devices.push(device);
-        await kvPut(env, skey, srec, (Date.parse(sub.expires + "T23:59:59Z") - now) / 1000 + 40 * 86400);
+        await kvPut(env, skey, srec, (sub.endMs - now) / 1000 + 40 * 86400);
       }
     }
     const subInfo = () => sub && ({
@@ -184,7 +196,7 @@ export default {
     if (sub) {
       srec.dayCount++;
       srec.usd = Math.round((srec.usd + cost) * 1e6) / 1e6;
-      await kvPut(env, skey, srec, (Date.parse(sub.expires + "T23:59:59Z") - now) / 1000 + 40 * 86400);
+      await kvPut(env, skey, srec, (sub.endMs - now) / 1000 + 40 * 86400);
       return json({ text, sub: subInfo(), cached: !!cached }, 200, h);
     }
     if (!exempt) {
