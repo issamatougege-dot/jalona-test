@@ -1,8 +1,18 @@
 // Jalona : serveur de préparation des leçons pour la version web publique.
-// Secret à ajouter dans Cloudflare (Settings > Variables and Secrets) : ANTHROPIC_API_KEY
-// Variables facultatives : ALLOWED_ORIGIN, MODEL, PER_HOUR (demandes par heure et par appareil)
+// Secret Cloudflare : ANTHROPIC_API_KEY
+// Liaison KV : LIMITS (espace jalona_limites)
+// Variables facultatives :
+//   ALLOWED_ORIGIN, MODEL, MAX_TOKENS (6000)
+//   FREE_LIMIT (5), PERIOD_DAYS (5), EXEMPT_IPS          -> version gratuite (payée par l'éditrice)
+//   LICENCE_PUBKEY  (clé publique des codes MC-, format JWK) -> abonnements
+//   SUB_BUDGET_USD (2.5)  budget d'IA inclus par abonné et par période de 30 jours
+//   SUB_DAILY (15)        demandes par jour et par abonné
+//   SUB_DEVICES (2)       appareils par code
+//   PRICE_IN (2), PRICE_OUT (10)  prix du modèle en $ par million de jetons
+//   CACHE_DAYS (30)       durée de conservation des fiches partagées
 const API = "https://api.anthropic.com/v1/messages";
-const hits = new Map(); // limite indicative par adresse IP (par instance)
+const hits = new Map(); // repli si KV absent (par instance)
+const DAY = 864e5;
 
 function cors(origin, allowed) {
   return {
@@ -13,6 +23,47 @@ function cors(origin, allowed) {
   };
 }
 const json = (obj, status, h) => new Response(JSON.stringify(obj), { status, headers: { ...h, "Content-Type": "application/json; charset=utf-8" } });
+const num = (v, d) => { const n = parseFloat(v); return Number.isFinite(n) ? n : d; };
+
+const b64uDec = (s) => { s = String(s).replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "="; return Uint8Array.from(atob(s), (c) => c.charCodeAt(0)); };
+async function sha256Hex(str) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Code d'abonnement : MC-<données base64url>.<signature base64url>
+// données = {"i":identifiant,"n":nom,"p":"m"|"s","e":"AAAA-MM-JJ"} signées avec ECDSA P-256 (SHA-256)
+let keyCache = null;
+async function verifyCode(code, env) {
+  if (!code || !env.LICENCE_PUBKEY) return null;
+  const m = /^MC-([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(String(code).trim());
+  if (!m) return { error: "code_invalid" };
+  try {
+    if (!keyCache || keyCache.raw !== env.LICENCE_PUBKEY) {
+      const jwk = JSON.parse(env.LICENCE_PUBKEY);
+      keyCache = { raw: env.LICENCE_PUBKEY, key: await crypto.subtle.importKey("jwk", { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y }, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]) };
+    }
+    const ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, keyCache.key, b64uDec(m[2]), new TextEncoder().encode(m[1]));
+    if (!ok) return { error: "code_invalid" };
+    const p = JSON.parse(new TextDecoder().decode(b64uDec(m[1])));
+    if (!p.i || !p.e) return { error: "code_invalid" };
+    const end = Date.parse(p.e + "T23:59:59Z");
+    if (!(end > Date.now())) return { error: "code_expired", expires: p.e };
+    return { id: String(p.i), name: String(p.n || ""), plan: p.p === "s" ? "s" : "m", expires: p.e };
+  } catch (e) {
+    return { error: "code_invalid" };
+  }
+}
+
+async function kvGet(env, key) {
+  const raw = env.LIMITS ? await env.LIMITS.get(key) : hits.get(key);
+  if (raw == null) return null;
+  try { return typeof raw === "string" ? JSON.parse(raw) : raw; } catch (e) { return null; }
+}
+async function kvPut(env, key, val, ttlSec) {
+  if (env.LIMITS) await env.LIMITS.put(key, JSON.stringify(val), ttlSec ? { expirationTtl: Math.max(60, Math.ceil(ttlSec)) } : undefined);
+  else { hits.set(key, val); if (hits.size > 5000) hits.clear(); }
+}
 
 export default {
   async fetch(req, env) {
@@ -22,55 +73,124 @@ export default {
     const url = new URL(req.url);
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: h });
     if (url.pathname === "/" && req.method === "GET") return json({ ok: true, service: "Jalona" }, 200, h);
-    if (url.pathname !== "/api/ai" || req.method !== "POST") return json({ error: "not_found" }, 404, h);
+    const isAi = url.pathname === "/api/ai", isSub = url.pathname === "/api/subscription";
+    if ((!isAi && !isSub) || req.method !== "POST") return json({ error: "not_found" }, 404, h);
     if (origin !== allowed) return json({ error: "not_granted" }, 403, h);
-    if (!env.ANTHROPIC_API_KEY) return json({ error: "not_granted" }, 503, h);
-
-    const ip = req.headers.get("CF-Connecting-IP") || "?";
-    const MAX = +(env.FREE_LIMIT || 5);
-    const DAYS = +(env.PERIOD_DAYS || 5);
-    const exempt = (env.EXEMPT_IPS || "").split(",").map((s) => s.trim()).includes(ip);
-    const key = "u:" + ip;
-    const now = Date.now();
-    let rec = { start: now, used: 0 };
-    if (!exempt) { const raw = env.LIMITS ? await env.LIMITS.get(key) : hits.get(key); try { const o = typeof raw === "string" ? JSON.parse(raw) : raw; if (o && now < o.start + DAYS * 864e5) rec = o; } catch (e) {} }
-    const resetAt = rec.start + DAYS * 864e5;
-    const reset = new Date(resetAt).toISOString();
-    const resetFr = new Date(resetAt).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" });
-    if (!exempt && rec.used >= MAX) return json({ error: "rate_limited", code: "free_limit", limit: MAX, days: DAYS, remaining: 0, reset, message: "Version gratuite : " + MAX + " demandes tous les " + DAYS + " jours. Ton compteur repart à zéro le " + resetFr + "." }, 429, h);
-    if (!exempt) { rec.used++; if (env.LIMITS) await env.LIMITS.put(key, JSON.stringify(rec), { expirationTtl: Math.ceil((resetAt - now) / 1000) + 3600 }); else hits.set(key, rec); if (hits.size > 5000) hits.clear(); }
 
     let body;
     try { body = await req.json(); } catch { return json({ error: "generic" }, 400, h); }
+    const now = Date.now();
+    const device = String(body?.device || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+
+    // ---------- Abonné : vérification du code ----------
+    let sub = null;
+    if (body?.code) {
+      const v = await verifyCode(body.code, env);
+      if (!v) return json({ error: "code_unavailable" }, 400, h);
+      if (v.error) return json({ error: v.error, expires: v.expires || null }, 402, h);
+      sub = v;
+    }
+
+    const BUDGET = num(env.SUB_BUDGET_USD, 2.5), DAILY = num(env.SUB_DAILY, 15), DEVICES = num(env.SUB_DEVICES, 2);
+    let srec = null, skey = null;
+    if (sub) {
+      skey = "s:" + sub.id;
+      srec = (await kvGet(env, skey)) || { start: now, usd: 0, day: "", dayCount: 0, devices: [] };
+      while (now >= srec.start + 30 * DAY) { srec.start += 30 * DAY; srec.usd = 0; }   // nouvelle période de 30 jours
+      const today = new Date(now).toISOString().slice(0, 10);
+      if (srec.day !== today) { srec.day = today; srec.dayCount = 0; }
+      if (device && !srec.devices.includes(device)) {
+        if (srec.devices.length >= DEVICES) return json({ error: "code_devices", devices: DEVICES }, 402, h);
+        srec.devices.push(device);
+        await kvPut(env, skey, srec, (Date.parse(sub.expires + "T23:59:59Z") - now) / 1000 + 40 * 86400);
+      }
+    }
+    const subInfo = () => sub && ({
+      name: sub.name, plan: sub.plan, expires: sub.expires,
+      budgetLeftPct: Math.max(0, Math.round(100 * (1 - srec.usd / BUDGET))),
+      todayLeft: Math.max(0, DAILY - srec.dayCount),
+      renews: new Date(srec.start + 30 * DAY).toISOString(),
+    });
+
+    if (isSub) {
+      if (!sub) return json({ error: "code_invalid" }, 402, h);
+      return json({ ok: true, sub: subInfo() }, 200, h);
+    }
+
+    if (!env.ANTHROPIC_API_KEY) return json({ error: "not_granted" }, 503, h);
     const prompt = String(body?.prompt || "").slice(0, 90000);
     if (!prompt) return json({ error: "generic" }, 400, h);
-    const content = [];
     const img = body?.image;
-    if (img && /^image\/(jpeg|png|gif|webp)$/.test(img.media_type) && typeof img.data === "string" && img.data.length < 7e6)
-      content.push({ type: "image", source: { type: "base64", media_type: img.media_type, data: img.data } });
-    content.push({ type: "text", text: prompt });
+    const imgOk = img && /^image\/(jpeg|png|gif|webp)$/.test(img.media_type) && typeof img.data === "string" && img.data.length < 7e6;
 
-    const r = await fetch(API, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": env.ANTHROPIC_API_KEY,
-        "anthropic-version": "2026-10-21",
-        "anthropic-beta": "server-side-fallback-2026-07-01",
-      },
-      body: JSON.stringify({
-        model: env.MODEL || "claude-opus-5-5",
-        max_tokens: 16000,
-        fallbacks: "default",
-        system: "Tu prépares du contenu scolaire pour une application de révision destinée à des collégiens. Réponds UNIQUEMENT avec du JSON valide, sans texte autour ni balises de code.",
-        messages: [{ role: "user", content }],
-      }),
-    });
-    if (r.status === 429) return json({ error: "rate_limited" }, 429, h);
-    if (!r.ok) return json({ error: "generic" }, 502, h);
-    const msg = await r.json();
-    if (msg.stop_reason === "refusal") return json({ error: "generic" }, 422, h);
-    const text = (msg.content || []).filter(b => b.type === "text").map(b => b.text).join("");
-    return json({ text, limit: exempt ? null : MAX, days: DAYS, remaining: exempt ? null : Math.max(0, MAX - rec.used), reset }, 200, h);
+    // ---------- Fiches partagées : une même demande n'est payée qu'une fois ----------
+    const MODEL = env.MODEL || "claude-sonnet-5-5";
+    const cacheKey = "c:" + await sha256Hex(MODEL + "\n" + prompt + "\n" + (imgOk ? img.media_type + await sha256Hex(img.data) : ""));
+    const cached = await kvGet(env, cacheKey);
+
+    // ---------- Contrôle des droits AVANT tout appel payant ----------
+    const ip = req.headers.get("CF-Connecting-IP") || "?";
+    const MAX = num(env.FREE_LIMIT, 5), DAYS = num(env.PERIOD_DAYS, 5);
+    const exempt = (env.EXEMPT_IPS || "").split(",").map((s) => s.trim()).includes(ip);
+    let rec = { start: now, used: 0 }, fkey = "u:" + ip;
+    if (sub) {
+      if (srec.dayCount >= DAILY) return json({ error: "rate_limited", code: "sub_daily", sub: subInfo() }, 429, h);
+      if (!cached && srec.usd >= BUDGET) return json({ error: "rate_limited", code: "sub_budget", sub: subInfo() }, 429, h);
+    } else if (!exempt) {
+      const o = await kvGet(env, fkey);
+      if (o && now < o.start + DAYS * DAY) rec = o;
+      if (rec.used >= MAX) {
+        const resetAt = rec.start + DAYS * DAY;
+        const resetFr = new Date(resetAt).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" });
+        return json({ error: "rate_limited", code: "free_limit", limit: MAX, days: DAYS, remaining: 0, reset: new Date(resetAt).toISOString(), message: "Version gratuite : " + MAX + " demandes tous les " + DAYS + " jours. Ton compteur repart à zéro le " + resetFr + "." }, 429, h);
+      }
+    }
+
+    let text, cost = 0;
+    if (cached && cached.text) {
+      text = cached.text;
+    } else {
+      const content = [];
+      if (imgOk) content.push({ type: "image", source: { type: "base64", media_type: img.media_type, data: img.data } });
+      content.push({ type: "text", text: prompt });
+      const r = await fetch(API, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": env.ANTHROPIC_API_KEY,
+          "anthropic-version": "2026-10-21",
+          "anthropic-beta": "server-side-fallback-2026-07-01",
+        },
+        body: JSON.stringify({
+          model: MODEL,
+          max_tokens: num(env.MAX_TOKENS, 6000),
+          fallbacks: "default",
+          system: "Tu prépares du contenu scolaire pour une application de révision destinée à des collégiens. Réponds UNIQUEMENT avec du JSON valide, sans texte autour ni balises de code.",
+          messages: [{ role: "user", content }],
+        }),
+      });
+      if (r.status === 429) return json({ error: "rate_limited" }, 429, h);
+      if (!r.ok) return json({ error: "generic" }, 502, h);
+      const msg = await r.json();
+      if (msg.stop_reason === "refusal") return json({ error: "generic" }, 422, h);
+      text = (msg.content || []).filter((b) => b.type === "text").map((b) => b.text).join("");
+      const u = msg.usage || {};
+      const inTok = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) * 1.25 + (u.cache_read_input_tokens || 0) * 0.1;
+      cost = (inTok * num(env.PRICE_IN, 2) + (u.output_tokens || 0) * num(env.PRICE_OUT, 10)) / 1e6;
+      if (text && msg.stop_reason !== "max_tokens") await kvPut(env, cacheKey, { text }, num(env.CACHE_DAYS, 30) * 86400);
+    }
+
+    // ---------- Décompte : l'abonné consomme SON budget, le gratuit son quota ----------
+    if (sub) {
+      srec.dayCount++;
+      srec.usd = Math.round((srec.usd + cost) * 1e6) / 1e6;
+      await kvPut(env, skey, srec, (Date.parse(sub.expires + "T23:59:59Z") - now) / 1000 + 40 * 86400);
+      return json({ text, sub: subInfo(), cached: !!cached }, 200, h);
+    }
+    if (!exempt) {
+      rec.used++;
+      await kvPut(env, fkey, rec, (rec.start + DAYS * DAY - now) / 1000 + 3600);
+    }
+    return json({ text, limit: exempt ? null : MAX, days: DAYS, remaining: exempt ? null : Math.max(0, MAX - rec.used), reset: new Date(rec.start + DAYS * DAY).toISOString(), cached: !!cached }, 200, h);
   },
 };
