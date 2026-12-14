@@ -10,7 +10,10 @@
 //   SUB_DEVICES (2)       appareils par code
 //   PRICE_IN (2), PRICE_OUT (10)  prix du modèle en $ par million de jetons
 //   CACHE_DAYS (30)       durée de conservation des fiches partagées
+// IA de secours (liaison Workers AI nommée AI) : FALLBACK ("off" pour couper), FALLBACK_MODEL,
+//   FALLBACK_DAILY (10 par appareil ou abonné et par jour), FALLBACK_MAX_TOKENS (4000)
 const API = "https://api.anthropic.com/v1/messages";
+const SYSTEM = "Tu prépares du contenu scolaire pour une application de révision destinée à des collégiens. Réponds UNIQUEMENT avec du JSON valide, sans texte autour ni balises de code.";
 const hits = new Map(); // repli si KV absent (par instance)
 const DAY = 864e5;
 
@@ -145,22 +148,57 @@ export default {
     const MAX = num(env.FREE_LIMIT, 5), DAYS = num(env.PERIOD_DAYS, 5);
     const exempt = (env.EXEMPT_IPS || "").split(",").map((s) => s.trim()).includes(ip);
     let rec = { start: now, used: 0 }, fkey = "u:" + ip;
+    let fbReason = "";               // raison du passage sur l'IA de secours (Workers AI)
+    let freeLimitBody = null;
     if (sub) {
       if (srec.dayCount >= DAILY) return json({ error: "rate_limited", code: "sub_daily", sub: subInfo() }, 429, h);
-      if (!cached && srec.usd >= BUDGET) return json({ error: "rate_limited", code: "sub_budget", sub: subInfo() }, 429, h);
+      if (!cached && srec.usd >= BUDGET) fbReason = "sub_budget";
     } else if (!exempt) {
       const o = await kvGet(env, fkey);
       if (o && now < o.start + DAYS * DAY) rec = o;
-      if (rec.used >= MAX) {
+      if (rec.used >= MAX && !cached) {
         const resetAt = rec.start + DAYS * DAY;
         const resetFr = new Date(resetAt).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" });
-        return json({ error: "rate_limited", code: "free_limit", limit: MAX, days: DAYS, remaining: 0, reset: new Date(resetAt).toISOString(), message: "Version gratuite : " + MAX + " demandes tous les " + DAYS + " jours. Ton compteur repart à zéro le " + resetFr + "." }, 429, h);
+        freeLimitBody = { error: "rate_limited", code: "free_limit", limit: MAX, days: DAYS, remaining: 0, reset: new Date(resetAt).toISOString(), message: "Version gratuite : " + MAX + " demandes tous les " + DAYS + " jours. Ton compteur repart à zéro le " + resetFr + "." };
+        fbReason = "free_limit";
       }
     }
 
-    let text, cost = 0;
+    // IA de secours : quota gratuit quotidien de Workers AI, plafonné par appareil et par jour.
+    const FB_DAILY = num(env.FALLBACK_DAILY, 10);
+    const fbKey = "f:" + (sub ? "s" + sub.id : ip) + ":" + new Date(now).toISOString().slice(0, 10);
+    async function fallback() {
+      if (!env.AI || env.FALLBACK === "off") return null;
+      const used = (await kvGet(env, fbKey)) || { n: 0 };
+      if (used.n >= FB_DAILY) return null;
+      try {
+        const out = await env.AI.run(env.FALLBACK_MODEL || "@cf/meta/llama-3.3-70b-instruct-fp8-fast", {
+          messages: [
+            { role: "system", content: SYSTEM },
+            { role: "user", content: prompt.slice(0, 60000) },
+          ],
+          max_tokens: num(env.FALLBACK_MAX_TOKENS, 4000),
+        });
+        let t = out && (typeof out.response === "string" ? out.response : out.response ? JSON.stringify(out.response) : "");
+        if (!t) return null;
+        used.n++;
+        await kvPut(env, fbKey, used, 2 * 86400);
+        return t;
+      } catch (e) {
+        return null; // quota épuisé ou modèle indisponible : on garde le message habituel
+      }
+    }
+
+    let text, cost = 0, usedFallback = false;
     if (cached && cached.text) {
       text = cached.text;
+    } else if (fbReason) {
+      text = await fallback();
+      if (!text) {
+        if (fbReason === "free_limit") return json(freeLimitBody, 429, h);
+        return json({ error: "rate_limited", code: "sub_budget", sub: subInfo() }, 429, h);
+      }
+      usedFallback = true;
     } else {
       const content = [];
       if (imgOk) content.push({ type: "image", source: { type: "base64", media_type: img.media_type, data: img.data } });
@@ -177,32 +215,38 @@ export default {
           model: MODEL,
           max_tokens: num(env.MAX_TOKENS, 6000),
           fallbacks: "default",
-          system: "Tu prépares du contenu scolaire pour une application de révision destinée à des collégiens. Réponds UNIQUEMENT avec du JSON valide, sans texte autour ni balises de code.",
+          system: SYSTEM,
           messages: [{ role: "user", content }],
         }),
       });
-      if (r.status === 429) return json({ error: "rate_limited" }, 429, h);
-      if (!r.ok) return json({ error: "generic" }, 502, h);
-      const msg = await r.json();
-      if (msg.stop_reason === "refusal") return json({ error: "generic" }, 422, h);
-      text = (msg.content || []).filter((b) => b.type === "text").map((b) => b.text).join("");
-      const u = msg.usage || {};
-      const inTok = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) * 1.25 + (u.cache_read_input_tokens || 0) * 0.1;
-      cost = (inTok * num(env.PRICE_IN, 2) + (u.output_tokens || 0) * num(env.PRICE_OUT, 10)) / 1e6;
-      if (text && msg.stop_reason !== "max_tokens") await kvPut(env, cacheKey, { text }, num(env.CACHE_DAYS, 30) * 86400);
+      if (!r.ok) {
+        // Plafond mensuel atteint, crédit épuisé ou surcharge : on bascule sur l'IA de secours.
+        text = (r.status === 429 || r.status === 400 || r.status === 402 || r.status === 403 || r.status === 529 || r.status >= 500) ? await fallback() : null;
+        if (!text) return json({ error: r.status === 429 ? "rate_limited" : "generic" }, r.status === 429 ? 429 : 502, h);
+        usedFallback = true; fbReason = "claude_unavailable";
+      } else {
+        const msg = await r.json();
+        if (msg.stop_reason === "refusal") return json({ error: "generic" }, 422, h);
+        text = (msg.content || []).filter((b) => b.type === "text").map((b) => b.text).join("");
+        const u = msg.usage || {};
+        const inTok = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) * 1.25 + (u.cache_read_input_tokens || 0) * 0.1;
+        cost = (inTok * num(env.PRICE_IN, 2) + (u.output_tokens || 0) * num(env.PRICE_OUT, 10)) / 1e6;
+        if (text && msg.stop_reason !== "max_tokens") await kvPut(env, cacheKey, { text }, num(env.CACHE_DAYS, 30) * 86400);
+      }
     }
+    const fb = usedFallback ? { fallback: true, fallbackReason: fbReason } : {};
 
     // ---------- Décompte : l'abonné consomme SON budget, le gratuit son quota ----------
     if (sub) {
       srec.dayCount++;
       srec.usd = Math.round((srec.usd + cost) * 1e6) / 1e6;
       await kvPut(env, skey, srec, (sub.endMs - now) / 1000 + 40 * 86400);
-      return json({ text, sub: subInfo(), cached: !!cached }, 200, h);
+      return json({ text, sub: subInfo(), cached: !!cached, ...fb }, 200, h);
     }
-    if (!exempt) {
+    if (!exempt && !(usedFallback && fbReason === "free_limit")) {
       rec.used++;
       await kvPut(env, fkey, rec, (rec.start + DAYS * DAY - now) / 1000 + 3600);
     }
-    return json({ text, limit: exempt ? null : MAX, days: DAYS, remaining: exempt ? null : Math.max(0, MAX - rec.used), reset: new Date(rec.start + DAYS * DAY).toISOString(), cached: !!cached }, 200, h);
+    return json({ text, limit: exempt ? null : MAX, days: DAYS, remaining: exempt ? null : Math.max(0, MAX - rec.used), reset: new Date(rec.start + DAYS * DAY).toISOString(), cached: !!cached, ...fb }, 200, h);
   },
 };
